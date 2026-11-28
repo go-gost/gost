@@ -4,7 +4,7 @@ go 1.26.3
 
 require (
 	github.com/go-gost/core v0.6.1
-	github.com/go-gost/x v0.28.1
+	github.com/go-gost/x v0.33.1
 	github.com/judwhite/go-svc v1.2.1
 	github.com/moby/moby/client v0.4.0
 	github.com/stretchr/testify v1.12.1
@@ -46,7 +46,7 @@ require (
 	github.com/gin-gonic/gin v1.12.0 // indirect
 	github.com/go-gost/go-shadowsocks2 v0.1.4 // indirect
 	github.com/go-gost/gosocks4 v0.1.0 // indirect
-	github.com/go-gost/gosocks5 v0.5.0 // indirect
+	github.com/go-gost/gosocks5 v0.5.1 // indirect
 	github.com/go-gost/plugin v0.8.1 // indirect
 	github.com/go-gost/quic-dissector v0.1.0 // indirect
 	github.com/go-gost/relay v0.7.0 // indirect

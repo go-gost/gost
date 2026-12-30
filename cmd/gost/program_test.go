@@ -1,21 +1,31 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-gost/core/logger"
 	"github.com/go-gost/x/config"
+	"github.com/go-gost/x/config/parsing"
 	xlogger "github.com/go-gost/x/logger"
 	xmetrics "github.com/go-gost/x/metrics"
 	"github.com/go-gost/x/registry"
@@ -66,6 +76,7 @@ func startTestProgramWithReload(t *testing.T, cfgContent string, reloadPeriod ti
 	origOutputFormat := outputFormat
 	origReload := reload
 	origGlobalCfg := config.Global()
+	origTLS := parsing.DefaultTLSConfig()
 	origMetricsEnabled := xmetrics.IsEnabled()
 	origLogger := logger.Default()
 
@@ -78,6 +89,7 @@ func startTestProgramWithReload(t *testing.T, cfgContent string, reloadPeriod ti
 	metricsAddr = ""
 	outputFormat = ""
 	reload = reloadPeriod
+	xmetrics.Enable(false)
 	logger.SetDefault(xlogger.NewLogger(xlogger.OutputOption(io.Discard)))
 
 	p := &program{}
@@ -103,6 +115,9 @@ func startTestProgramWithReload(t *testing.T, cfgContent string, reloadPeriod ti
 		outputFormat = origOutputFormat
 		reload = origReload
 		config.Set(origGlobalCfg)
+		if origTLS != nil {
+			parsing.SetDefaultTLSConfig(origTLS)
+		}
 		xmetrics.Enable(origMetricsEnabled)
 		if origLogger != nil {
 			logger.SetDefault(origLogger)
@@ -800,5 +815,366 @@ services:
 	}
 	if len(cfg.Services) != 1 || cfg.Services[0].Name != "svc0" {
 		t.Fatalf("GET /config services = %+v, want only svc0", cfg.Services)
+	}
+}
+
+func writeSelfSignedCert(t *testing.T, dir, prefix string) (string, string) {
+	t.Helper()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject: pkix.Name{
+			Organization: []string{"GOST Test"},
+			CommonName:   "localhost",
+		},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+
+	derBytes, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+
+	keyBytes, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal private key: %v", err)
+	}
+
+	certPath := filepath.Join(dir, prefix+".crt")
+	keyPath := filepath.Join(dir, prefix+".key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes}), 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes}), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	return certPath, keyPath
+}
+
+func TestReloadConfigInvalidTLSPreservesRunningServicesAndState(t *testing.T) {
+	cases := []struct {
+		name           string
+		initialMetrics bool
+		reloadMetrics  bool
+	}{
+		{
+			name:           "metrics_disabled_to_enabled",
+			initialMetrics: false,
+			reloadMetrics:  true,
+		},
+		{
+			name:           "metrics_enabled_to_disabled",
+			initialMetrics: true,
+			reloadMetrics:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := startTestBackend(t)
+			apiListen := freeTCPAddr(t)
+			metricsListen := freeTCPAddr(t)
+			svc0Addr := freeTCPAddr(t)
+			svc1Addr := freeTCPAddr(t)
+
+			certDir := t.TempDir()
+			validCert, validKey := writeSelfSignedCert(t, certDir, "valid")
+			missingCert := filepath.Join(certDir, "missing.crt")
+			missingKey := filepath.Join(certDir, "missing.key")
+
+			initialMetricsYAML := ""
+			if tc.initialMetrics {
+				initialMetricsYAML = fmt.Sprintf("metrics:\n  addr: %s\n", metricsListen)
+			}
+
+			initialYAML := fmt.Sprintf(`
+log:
+  output: none
+  level: warn
+tls:
+  certFile: %s
+  keyFile: %s
+api:
+  addr: %s
+%sservices:
+  - name: svc0
+    addr: %s
+    handler:
+      type: http
+      auth:
+        username: alice
+        password: secret
+    listener:
+      type: tcp
+`, validCert, validKey, apiListen, initialMetricsYAML, svc0Addr)
+
+			p, cfgPath := startTestProgram(t, initialYAML)
+
+			assertProxyOK(t, svc0Addr, "alice", "secret", backend.URL)
+			assertProxyAuthRejected(t, svc0Addr, "bob", "newpass", backend.URL)
+			waitUntil(t, 2*time.Second, "initial GET /config", func() error {
+				_, cfg, err := fetchConfigAPI(apiListen)
+				if err != nil {
+					return err
+				}
+				if len(cfg.Services) != 1 || cfg.Services[0].Name != "svc0" {
+					return fmt.Errorf("unexpected initial services: %+v", cfg.Services)
+				}
+				return nil
+			})
+			if tc.initialMetrics {
+				waitUntil(t, 2*time.Second, "initial metrics ready", func() error {
+					resp, err := http.Get("http://" + metricsListen + "/metrics")
+					if err != nil {
+						return err
+					}
+					resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						return fmt.Errorf("metrics status %d", resp.StatusCode)
+					}
+					return nil
+				})
+			}
+
+			origSvc := registry.ServiceRegistry().Get("svc0")
+			if origSvc == nil {
+				t.Fatal("expected svc0 to be registered")
+			}
+			origCfg := config.Global()
+			if origCfg == nil {
+				t.Fatal("expected non-nil global config")
+			}
+			origTLS := parsing.DefaultTLSConfig()
+			if origTLS == nil {
+				t.Fatal("expected non-nil default TLS config")
+			}
+			origLogger := logger.Default()
+			if origLogger == nil {
+				t.Fatal("expected non-nil default logger")
+			}
+			if origLogger.GetLevel() != logger.WarnLevel {
+				t.Fatalf("initial logger level = %q, want %q", origLogger.GetLevel(), logger.WarnLevel)
+			}
+			if xmetrics.IsEnabled() != tc.initialMetrics {
+				t.Fatalf("initial xmetrics.IsEnabled() = %t, want %t", xmetrics.IsEnabled(), tc.initialMetrics)
+			}
+			origAPI := p.srvApi
+			origMetrics := p.srvMetrics
+
+			reloadMetricsYAML := ""
+			if tc.reloadMetrics {
+				reloadMetricsYAML = fmt.Sprintf("metrics:\n  addr: %s\n", metricsListen)
+			}
+
+			// Reload changes logger level, metrics state, and services alongside an invalid TLS config.
+			brokenYAML := fmt.Sprintf(`
+log:
+  output: none
+  level: debug
+tls:
+  certFile: %s
+  keyFile: %s
+api:
+  addr: %s
+%sservices:
+  - name: svc0
+    addr: %s
+    handler:
+      type: http
+      auth:
+        username: bob
+        password: newpass
+    listener:
+      type: tcp
+  - name: svc1
+    addr: %s
+    handler:
+      type: http
+    listener:
+      type: tcp
+`, missingCert, missingKey, apiListen, reloadMetricsYAML, svc0Addr, svc1Addr)
+
+			if err := os.WriteFile(cfgPath, []byte(brokenYAML), 0o600); err != nil {
+				t.Fatalf("write broken TLS config: %v", err)
+			}
+
+			err := p.reloadConfig()
+			if err == nil {
+				t.Fatal("expected reloadConfig to fail on nonexistent TLS cert/key, got nil")
+			}
+
+			// 1. Registered service instance must be the exact same pointer (not closed or recreated).
+			svcs := registry.ServiceRegistry().GetAll()
+			if len(svcs) != 1 || svcs["svc0"] != origSvc {
+				t.Fatalf("svc0 instance changed on rejected TLS reload: got %p (count=%d), want %p", svcs["svc0"], len(svcs), origSvc)
+			}
+
+			// 2. Auxiliary listeners must not be closed or recreated.
+			if p.srvApi != origAPI {
+				t.Fatalf("API service instance changed on rejected TLS reload: got %p, want %p", p.srvApi, origAPI)
+			}
+			if p.srvMetrics != origMetrics {
+				t.Fatalf("metrics service instance changed on rejected TLS reload: got %p, want %p", p.srvMetrics, origMetrics)
+			}
+
+			// 3. Global config, TLS config, default logger, and metrics-enabled state must be unchanged / restored.
+			if !reflect.DeepEqual(config.Global(), origCfg) {
+				t.Fatalf("config.Global() changed on rejected TLS reload: got %+v, want %+v", config.Global(), origCfg)
+			}
+			if parsing.DefaultTLSConfig() != origTLS {
+				t.Fatalf("DefaultTLSConfig() changed on rejected TLS reload: got %p, want %p", parsing.DefaultTLSConfig(), origTLS)
+			}
+			if logger.Default() != origLogger {
+				t.Fatalf("logger.Default() was not restored: got %p (level=%q), want %p (level=%q)",
+					logger.Default(), logger.Default().GetLevel(), origLogger, origLogger.GetLevel())
+			}
+			if xmetrics.IsEnabled() != tc.initialMetrics {
+				t.Fatalf("xmetrics.IsEnabled() = %t after rejected TLS reload, want %t", xmetrics.IsEnabled(), tc.initialMetrics)
+			}
+
+			// 4. Live loopback HTTP proxy must remain healthy with original auth and no zombie svc1.
+			assertProxyOK(t, svc0Addr, "alice", "secret", backend.URL)
+			assertProxyAuthRejected(t, svc0Addr, "bob", "newpass", backend.URL)
+			assertNotListening(t, svc1Addr)
+
+			raw, cfg, err := fetchConfigAPI(apiListen)
+			if err != nil {
+				t.Fatalf("GET /config after rejected TLS reload: %v", err)
+			}
+			if strings.Contains(raw, "missing.crt") || strings.Contains(raw, "svc1") {
+				t.Fatalf("GET /config exposed rejected TLS config:\n%s", raw)
+			}
+			if len(cfg.Services) != 1 || cfg.Services[0].Name != "svc0" {
+				t.Fatalf("GET /config services = %+v, want only svc0", cfg.Services)
+			}
+
+			if tc.initialMetrics {
+				resp, err := http.Get("http://" + metricsListen + "/metrics")
+				if err != nil {
+					t.Fatalf("GET /metrics after rejected TLS reload: %v", err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("GET /metrics status = %d, want 200", resp.StatusCode)
+				}
+			}
+		})
+	}
+}
+
+func TestReloadConfigJoinsRollbackError(t *testing.T) {
+	apiListen := freeTCPAddr(t)
+	metricsListen := freeTCPAddr(t)
+	svc0Addr := freeTCPAddr(t)
+	badAddr := freeTCPAddr(t)
+
+	certDir := t.TempDir()
+	cert1, key1 := writeSelfSignedCert(t, certDir, "initial")
+	cert2, key2 := writeSelfSignedCert(t, certDir, "reload")
+
+	initialYAML := fmt.Sprintf(`
+log:
+  output: none
+  level: warn
+tls:
+  certFile: %s
+  keyFile: %s
+api:
+  addr: %s
+services:
+  - name: svc0
+    addr: %s
+    handler:
+      type: http
+    listener:
+      type: tcp
+`, cert1, key1, apiListen, svc0Addr)
+
+	p, cfgPath := startTestProgram(t, initialYAML)
+
+	origCfg := config.Global()
+	origTLS := parsing.DefaultTLSConfig()
+	origLogger := logger.Default()
+	origMetricsEnabled := xmetrics.IsEnabled()
+
+	// Remove the initial cert/key so rollback's loader.Load(prevCfg) will fail.
+	if err := os.Remove(cert1); err != nil {
+		t.Fatalf("remove initial cert: %v", err)
+	}
+	if err := os.Remove(key1); err != nil {
+		t.Fatalf("remove initial key: %v", err)
+	}
+
+	// Reload uses a valid TLS cert (so LoadWithStatus enters registry replacement, started == true),
+	// then fails while parsing svc_bad, triggering rollback which also fails due to missing cert1.
+	brokenYAML := fmt.Sprintf(`
+log:
+  output: none
+  level: debug
+tls:
+  certFile: %s
+  keyFile: %s
+api:
+  addr: %s
+metrics:
+  addr: %s
+services:
+  - name: svc_bad
+    addr: %s
+    handler:
+      type: nonexistent
+    listener:
+      type: tcp
+`, cert2, key2, apiListen, metricsListen, badAddr)
+
+	if err := os.WriteFile(cfgPath, []byte(brokenYAML), 0o600); err != nil {
+		t.Fatalf("write broken config: %v", err)
+	}
+
+	err := p.reloadConfig()
+	if err == nil {
+		t.Fatal("expected reloadConfig to return joined reload and rollback errors, got nil")
+	}
+
+	var multi interface{ Unwrap() []error }
+	if !errors.As(err, &multi) {
+		t.Fatalf("expected joined error implementing Unwrap() []error, got %T: %v", err, err)
+	}
+	if errs := multi.Unwrap(); len(errs) != 2 {
+		t.Fatalf("joined error count = %d (%v), want 2", len(errs), errs)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected joined error to wrap rollback os.ErrNotExist, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "rollback config") {
+		t.Fatalf("expected joined error to mention rollback config, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "nonexistent") {
+		t.Fatalf("expected joined error to retain original load error, got: %v", err)
+	}
+
+	if !reflect.DeepEqual(config.Global(), origCfg) {
+		t.Fatalf("config.Global() not restored after failed rollback: got %+v, want %+v", config.Global(), origCfg)
+	}
+	if logger.Default() != origLogger {
+		t.Fatalf("logger.Default() not restored after failed rollback")
+	}
+	if xmetrics.IsEnabled() != origMetricsEnabled {
+		t.Fatalf("xmetrics.IsEnabled() = %t, want %t", xmetrics.IsEnabled(), origMetricsEnabled)
+	}
+	if parsing.DefaultTLSConfig() != origTLS {
+		t.Fatalf("DefaultTLSConfig() not restored after failed rollback")
+	}
+	if svcs := registry.ServiceRegistry().GetAll(); len(svcs) != 0 {
+		t.Fatalf("expected empty ServiceRegistry after failed rollback, got %v", svcs)
 	}
 }

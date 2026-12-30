@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,6 +20,7 @@ import (
 	xauth "github.com/go-gost/x/auth"
 	"github.com/go-gost/x/config"
 	"github.com/go-gost/x/config/loader"
+	"github.com/go-gost/x/config/parsing"
 	auth_parser "github.com/go-gost/x/config/parsing/auth"
 	"github.com/go-gost/x/config/parsing/parser"
 	xmetrics "github.com/go-gost/x/metrics"
@@ -266,17 +269,31 @@ func (p *program) reloadConfig() error {
 	}
 
 	prevCfg := config.Global()
+	prevTLS := parsing.DefaultTLSConfig()
+	prevLogger := logger.Default()
 	prevMetricsEnabled := xmetrics.IsEnabled()
 
 	xmetrics.Enable(cfg.Metrics != nil && cfg.Metrics.Addr != "")
 
-	if err := loader.Load(cfg); err != nil {
-		p.rollback(prevCfg, prevMetricsEnabled, false)
+	started, err := loader.LoadWithStatus(cfg)
+	if err != nil {
+		if !started {
+			if prevLogger != nil {
+				logger.SetDefault(prevLogger)
+			}
+			xmetrics.Enable(prevMetricsEnabled)
+			return err
+		}
+		if rollbackErr := p.rollback(prevCfg, prevTLS, prevLogger, prevMetricsEnabled, false); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
 		return err
 	}
 
 	if err := p.run(cfg); err != nil {
-		p.rollback(prevCfg, prevMetricsEnabled, true)
+		if rollbackErr := p.rollback(prevCfg, prevTLS, prevLogger, prevMetricsEnabled, true); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
 		return err
 	}
 
@@ -285,30 +302,42 @@ func (p *program) reloadConfig() error {
 	return nil
 }
 
-func (p *program) rollback(prevCfg *config.Config, prevMetricsEnabled bool, restartAux bool) {
+func (p *program) rollback(prevCfg *config.Config, prevTLS *tls.Config, prevLogger logger.Logger, prevMetricsEnabled bool, restartAux bool) error {
 	unregisterServices()
+	if prevLogger != nil {
+		logger.SetDefault(prevLogger)
+	}
+	if prevTLS != nil {
+		parsing.SetDefaultTLSConfig(prevTLS)
+	}
 	xmetrics.Enable(prevMetricsEnabled)
 	config.Set(prevCfg)
 
 	if prevCfg == nil {
-		return
+		return nil
 	}
 
 	if err := loader.Load(prevCfg); err != nil {
 		unregisterServices()
-		logger.Default().Errorf("rollback config: %v", err)
-		return
+		if prevLogger != nil {
+			logger.SetDefault(prevLogger)
+		}
+		if prevTLS != nil {
+			parsing.SetDefaultTLSConfig(prevTLS)
+		}
+		return fmt.Errorf("rollback config: %w", err)
 	}
 
 	if restartAux {
 		if err := p.run(prevCfg); err != nil {
-			logger.Default().Errorf("rollback services: %v", err)
 			startServices()
+			return fmt.Errorf("rollback services: %w", err)
 		}
-		return
+		return nil
 	}
 
 	startServices()
+	return nil
 }
 
 func startServices() {

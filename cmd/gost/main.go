@@ -30,15 +30,16 @@ func (l *stringList) Set(value string) error {
 }
 
 var (
-	cfgFiles     stringList
-	outputFormat string
-	services     stringList
-	nodes        stringList
-	debug        bool
-	trace        bool
-	apiAddr      string
-	metricsAddr  string
-	reload       time.Duration
+	cfgFiles            stringList
+	admissionChecksFile string
+	outputFormat        string
+	services            stringList
+	nodes               stringList
+	debug               bool
+	trace               bool
+	apiAddr             string
+	metricsAddr         string
+	reload              time.Duration
 )
 
 func init() {
@@ -113,6 +114,7 @@ func init() {
 	flag.Var(&services, "L", "service list")
 	flag.Var(&nodes, "F", "chain node list")
 	flag.Var(&cfgFiles, "C", "config file(s), URL(s), or inline JSON")
+	flag.StringVar(&admissionChecksFile, "admission-checks", "", "local JSON file of startup admission checks")
 	flag.BoolVar(&printVersion, "V", false, "print version")
 	flag.StringVar(&outputFormat, "O", "", "output format, one of yaml|json format")
 	flag.BoolVar(&debug, "D", false, "debug mode")

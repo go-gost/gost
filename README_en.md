@@ -95,6 +95,36 @@ go build
 docker run --rm gogost/gost -V
 ```
 
+## Local admission checks
+
+The optional `-admission-checks` flag loads named commands from a local JSON
+file once at startup. For example, `/etc/gost/checks.json`:
+
+```json
+[
+  {"name": "tunnel-up", "command": ["/usr/local/bin/check-tunnel"], "timeout": "2s"}
+]
+```
+
+Reference the check by name in the regular configuration:
+
+```yaml
+admissions:
+  - name: tunnel-access
+    check: tunnel-up
+    reload: 30s
+```
+
+```bash
+gost -C gost.yml -admission-checks /etc/gost/checks.json
+```
+
+Set a service's `admission` to `tunnel-access`. The command is executed
+directly with its fixed arguments and timeout; exit code 0 allows new
+connections while the result is fresh. The file and executable must be
+trusted by the local operator. Remote configuration and the REST API only
+reference names, and editing the definitions requires restarting GOST.
+
 ## Tools
 
 ### GUI

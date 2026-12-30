@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	xauth "github.com/go-gost/x/auth"
 	"github.com/go-gost/x/config"
 	"github.com/go-gost/x/config/loader"
+	"github.com/go-gost/x/config/parsing"
 	auth_parser "github.com/go-gost/x/config/parsing/auth"
 	"github.com/go-gost/x/config/parsing/parser"
 	xmetrics "github.com/go-gost/x/metrics"
@@ -27,6 +31,8 @@ import (
 )
 
 type program struct {
+	mu           sync.Mutex
+	stopped      bool
 	srvApi       service.Service
 	srvMetrics   service.Service
 	srvProfiling *http.Server
@@ -73,47 +79,39 @@ func (p *program) Start() error {
 		return err
 	}
 
-	if err := p.run(cfg); err != nil {
+	p.mu.Lock()
+	err = p.run(cfg)
+	p.mu.Unlock()
+	if err != nil {
 		return err
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
-	go p.reload(ctx)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGHUP)
+	go p.reload(ctx, sigCh)
 
 	return nil
 }
 
 func (p *program) run(cfg *config.Config) error {
-	for _, svc := range registry.ServiceRegistry().GetAll() {
-		svc := svc
-		go func() {
-			svc.Serve()
-		}()
-	}
+	var (
+		newApi     service.Service
+		newMetrics service.Service
+		err        error
+	)
 
 	if p.srvApi != nil {
 		p.srvApi.Close()
 		p.srvApi = nil
 	}
 	if cfg.API != nil {
-		s, err := buildApiService(cfg.API)
+		newApi, err = buildApiService(cfg.API)
 		if err != nil {
 			return err
 		}
-
-		p.srvApi = s
-
-		go func() {
-			defer s.Close()
-
-			log := logger.Default().WithFields(map[string]any{"kind": "service", "service": "@api"})
-
-			log.Info("listening on ", s.Addr())
-			if err := s.Serve(); !errors.Is(err, http.ErrServerClosed) {
-				log.Error(err)
-			}
-		}()
 	}
 
 	if p.srvMetrics != nil {
@@ -121,23 +119,14 @@ func (p *program) run(cfg *config.Config) error {
 		p.srvMetrics = nil
 	}
 	if cfg.Metrics != nil && cfg.Metrics.Addr != "" {
-		s, err := buildMetricsService(cfg.Metrics)
+		newMetrics, err = buildMetricsService(cfg.Metrics)
 		if err != nil {
+			if newApi != nil {
+				newApi.Close()
+				_ = newApi.Serve()
+			}
 			return err
 		}
-
-		p.srvMetrics = s
-
-		go func() {
-			defer s.Close()
-
-			log := logger.Default().WithFields(map[string]any{"kind": "service", "service": "@metrics"})
-
-			log.Info("listening on ", s.Addr())
-			if err := s.Serve(); !errors.Is(err, http.ErrServerClosed) {
-				log.Error(err)
-			}
-		}()
 	}
 
 	if p.srvProfiling != nil {
@@ -166,6 +155,36 @@ func (p *program) run(cfg *config.Config) error {
 		}()
 	}
 
+	if newApi != nil {
+		p.srvApi = newApi
+		go func(s service.Service) {
+			defer s.Close()
+
+			log := logger.Default().WithFields(map[string]any{"kind": "service", "service": "@api"})
+
+			log.Info("listening on ", s.Addr())
+			if err := s.Serve(); !errors.Is(err, http.ErrServerClosed) {
+				log.Error(err)
+			}
+		}(newApi)
+	}
+
+	if newMetrics != nil {
+		p.srvMetrics = newMetrics
+		go func(s service.Service) {
+			defer s.Close()
+
+			log := logger.Default().WithFields(map[string]any{"kind": "service", "service": "@metrics"})
+
+			log.Info("listening on ", s.Addr())
+			if err := s.Serve(); !errors.Is(err, http.ErrServerClosed) {
+				log.Error(err)
+			}
+		}(newMetrics)
+	}
+
+	startServices()
+
 	return nil
 }
 
@@ -174,32 +193,38 @@ func (p *program) Stop() error {
 		p.cancel()
 	}
 
-	for name, srv := range registry.ServiceRegistry().GetAll() {
-		srv.Close()
+	p.mu.Lock()
+	p.stopped = true
+
+	for name := range registry.ServiceRegistry().GetAll() {
+		registry.ServiceRegistry().Unregister(name)
 		logger.Default().Debugf("service %s shutdown", name)
 	}
 
 	if p.srvApi != nil {
 		p.srvApi.Close()
+		p.srvApi = nil
 		logger.Default().Debug("service @api shutdown")
 	}
 	if p.srvMetrics != nil {
 		p.srvMetrics.Close()
+		p.srvMetrics = nil
 		logger.Default().Debug("service @metrics shutdown")
 	}
 	if p.srvProfiling != nil {
 		p.srvProfiling.Close()
+		p.srvProfiling = nil
 		logger.Default().Debug("service @profiling shutdown")
 	}
+	p.mu.Unlock()
 
 	xplugin.Shutdown()
 
 	return nil
 }
 
-func (p *program) reload(ctx context.Context) {
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, syscall.SIGHUP)
+func (p *program) reload(ctx context.Context, c chan os.Signal) {
+	defer signal.Stop(c)
 
 	var ticker <-chan time.Time
 	if reload > 0 {
@@ -231,21 +256,103 @@ func (p *program) reload(ctx context.Context) {
 }
 
 func (p *program) reloadConfig() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.stopped {
+		return nil
+	}
+
 	cfg, err := parser.Parse()
 	if err != nil {
 		return err
 	}
-	config.Set(cfg)
 
-	if err := loader.Load(cfg); err != nil {
+	prevCfg := config.Global()
+	prevTLS := parsing.DefaultTLSConfig()
+	prevLogger := logger.Default()
+	prevMetricsEnabled := xmetrics.IsEnabled()
+
+	xmetrics.Enable(cfg.Metrics != nil && cfg.Metrics.Addr != "")
+
+	started, err := loader.LoadWithStatus(cfg)
+	if err != nil {
+		if !started {
+			if prevLogger != nil {
+				logger.SetDefault(prevLogger)
+			}
+			xmetrics.Enable(prevMetricsEnabled)
+			return err
+		}
+		if rollbackErr := p.rollback(prevCfg, prevTLS, prevLogger, prevMetricsEnabled, false); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
 		return err
 	}
 
 	if err := p.run(cfg); err != nil {
+		if rollbackErr := p.rollback(prevCfg, prevTLS, prevLogger, prevMetricsEnabled, true); rollbackErr != nil {
+			return errors.Join(err, rollbackErr)
+		}
 		return err
 	}
 
+	config.Set(cfg)
+
 	return nil
+}
+
+func (p *program) rollback(prevCfg *config.Config, prevTLS *tls.Config, prevLogger logger.Logger, prevMetricsEnabled bool, restartAux bool) error {
+	unregisterServices()
+	if prevLogger != nil {
+		logger.SetDefault(prevLogger)
+	}
+	if prevTLS != nil {
+		parsing.SetDefaultTLSConfig(prevTLS)
+	}
+	xmetrics.Enable(prevMetricsEnabled)
+	config.Set(prevCfg)
+
+	if prevCfg == nil {
+		return nil
+	}
+
+	if err := loader.Load(prevCfg); err != nil {
+		unregisterServices()
+		if prevLogger != nil {
+			logger.SetDefault(prevLogger)
+		}
+		if prevTLS != nil {
+			parsing.SetDefaultTLSConfig(prevTLS)
+		}
+		return fmt.Errorf("rollback config: %w", err)
+	}
+
+	if restartAux {
+		if err := p.run(prevCfg); err != nil {
+			startServices()
+			return fmt.Errorf("rollback services: %w", err)
+		}
+		return nil
+	}
+
+	startServices()
+	return nil
+}
+
+func startServices() {
+	for _, svc := range registry.ServiceRegistry().GetAll() {
+		svc := svc
+		go func() {
+			svc.Serve()
+		}()
+	}
+}
+
+func unregisterServices() {
+	for name := range registry.ServiceRegistry().GetAll() {
+		registry.ServiceRegistry().Unregister(name)
+	}
 }
 
 func buildApiService(cfg *config.APIConfig) (service.Service, error) {

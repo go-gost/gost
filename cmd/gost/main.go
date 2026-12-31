@@ -44,21 +44,17 @@ var (
 func init() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile | log.Lmicroseconds)
 
-	args := strings.Join(os.Args[1:], "  ")
-
-	if strings.Contains(args, " -- ") {
+	if wargsList := splitWorkerArgs(os.Args[1:]); len(wargsList) > 0 {
 		var (
 			wg  sync.WaitGroup
 			ret atomic.Int32
 		)
 
-		wargsList := strings.Split(" "+args+" ", " -- ")
-
 		ctx, cancel := context.WithCancel(context.Background())
 
 		for wid, wargs := range wargsList {
 			wg.Go(func() {
-				worker(wid, strings.Split(strings.TrimSpace(wargs), "  "), ctx, &ret)
+				worker(wid, wargs, ctx, &ret)
 			})
 		}
 
@@ -67,6 +63,36 @@ func init() {
 
 		os.Exit(int(ret.Load()))
 	}
+}
+
+// splitWorkerArgs splits args into one group per worker on exact "--"
+// tokens. It returns nil when there is no separator, so a normal run is
+// unaffected. Arguments are passed through unchanged, so values that
+// contain spaces or "--" (such as inline JSON passed to -C) stay intact.
+// Empty groups from a leading, trailing or repeated separator are dropped
+// instead of spawning a worker with no arguments.
+func splitWorkerArgs(args []string) [][]string {
+	var groups [][]string
+	var group []string
+	seenSeparator := false
+	for _, arg := range args {
+		if arg == "--" {
+			seenSeparator = true
+			if len(group) > 0 {
+				groups = append(groups, group)
+				group = nil
+			}
+			continue
+		}
+		group = append(group, arg)
+	}
+	if !seenSeparator {
+		return nil
+	}
+	if len(group) > 0 {
+		groups = append(groups, group)
+	}
+	return groups
 }
 
 func worker(id int, args []string, ctx context.Context, ret *atomic.Int32) {

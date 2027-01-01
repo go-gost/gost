@@ -172,3 +172,6 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	gvisor.dev/gvisor v0.0.0-20250523182742-eede7a881b20 // indirect
 )
+
+// Temporary dependency on go-gost/x#168 until it is merged.
+replace github.com/go-gost/x => github.com/emosheeep/x v0.0.0-20261230124644-ad32daeb00b5

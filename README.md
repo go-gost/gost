@@ -95,6 +95,34 @@ go build
 docker run --rm gogost/gost -V
 ```
 
+## 本地准入检查
+
+可选参数 `-admission-checks` 在启动时从本地 JSON 文件加载命名检查。例如
+`/etc/gost/checks.json`：
+
+```json
+[
+  {"name": "tunnel-up", "command": ["/usr/local/bin/check-tunnel"], "timeout": "2s"}
+]
+```
+
+在普通配置中按名称引用：
+
+```yaml
+admissions:
+  - name: tunnel-access
+    check: tunnel-up
+    reload: 30s
+```
+
+```bash
+gost -C gost.yml -admission-checks /etc/gost/checks.json
+```
+
+将服务的 `admission` 设为 `tunnel-access`。检查命令直接执行，参数和超时固定；
+退出码为 0 且结果未过期时允许新连接。文件和可执行程序必须由本地运维人员信任。
+远程配置及 REST API 只能引用检查名称，修改检查定义后须重启 GOST。
+
 ## 工具
 
 ### GUI

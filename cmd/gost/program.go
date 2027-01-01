@@ -41,6 +41,10 @@ type program struct {
 }
 
 func (p *program) Init(env svc.Environment) error {
+	if err := registerAdmissionChecks(admissionChecksFile); err != nil {
+		return err
+	}
+
 	parser.Init(parser.Args{
 		CfgFiles:    cfgFiles,
 		Services:    services,
@@ -215,6 +219,10 @@ func (p *program) Stop() error {
 		p.srvProfiling.Close()
 		p.srvProfiling = nil
 		logger.Default().Debug("service @profiling shutdown")
+	}
+	// Stop admission polling and any running local check before process exit.
+	for name := range registry.AdmissionRegistry().GetAll() {
+		registry.AdmissionRegistry().Unregister(name)
 	}
 	p.mu.Unlock()
 
